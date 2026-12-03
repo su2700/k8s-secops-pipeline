@@ -1,0 +1,5 @@
+/.kind-kubeconfig
+
+__pycache__/
+
+/bin/

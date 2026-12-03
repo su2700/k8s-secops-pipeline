@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vulnerable-app
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vulnerable-app
+  template:
+    metadata:
+      labels:
+        app: vulnerable-app
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:stable-alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          # Intentional findings for the disposable lab, including missing resource limits.
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          volumeMounts:
+            - name: demo-node-directory
+              mountPath: /demo-node-directory
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+      volumes:
+        - name: demo-node-directory
+          hostPath:
+            # Empty scratch directory inside the kind node.
+            path: /var/local/k8s-secops-pipeline-demo
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vulnerable-app
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: vulnerable-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

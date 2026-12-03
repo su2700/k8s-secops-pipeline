@@ -1,0 +1,58 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "registry.example.invalid/acorn/demo-web:before",
+  "ArtifactType": "container_image",
+  "Results": [
+    {
+      "Target": "registry.example.invalid/acorn/demo-web:before (alpine 3.24.0)",
+      "Class": "os-pkgs",
+      "Type": "alpine",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "DEMO-VULN-001",
+          "PkgName": "acorn-lib",
+          "InstalledVersion": "1.0.0",
+          "FixedVersion": "1.0.2",
+          "Severity": "HIGH",
+          "Title": "Synthetic package advisory"
+        },
+        {
+          "VulnerabilityID": "DEMO-VULN-001",
+          "PkgName": "acorn-lib",
+          "InstalledVersion": "1.0.0",
+          "FixedVersion": "1.0.3",
+          "Severity": "CRITICAL",
+          "Title": "Synthetic package advisory"
+        }
+      ]
+    },
+    {
+      "Target": "deploy/demo-web.yaml",
+      "Class": "config",
+      "Type": "kubernetes",
+      "Misconfigurations": [
+        {
+          "ID": "DEMO-K8S-001",
+          "Title": "Synthetic privileged workload finding",
+          "Severity": "HIGH",
+          "Status": "FAIL",
+          "CauseMetadata": {
+            "Resource": "Deployment/demo-web",
+            "StartLine": 18,
+            "EndLine": 20
+          }
+        },
+        {
+          "ID": "DEMO-K8S-002",
+          "Title": "Synthetic advisory finding",
+          "Severity": "LOW",
+          "Status": "FAIL",
+          "CauseMetadata": {
+            "Resource": "Deployment/demo-web",
+            "StartLine": 24
+          }
+        }
+      ]
+    }
+  ]
+}
