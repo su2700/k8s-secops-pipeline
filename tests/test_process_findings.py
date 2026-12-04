@@ -105,6 +105,41 @@ class FindingsTests(unittest.TestCase):
             self.assertEqual(len(next_rows), 3)
             self.assertTrue(all(row["status"] == "Open" for row in next_rows))
 
+    def test_mixed_conftest_trivy_baseline(self):
+        conftest = ROOT / "examples/sample-conftest-report.json"
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            state = directory / "state.json"
+            context = directory / "context.json"
+            context.write_text('{"assets":{"deploy/demo-web.yaml":{"exposed":true}}}', encoding="utf-8")
+            command = [sys.executable, str(SCRIPT), str(SAMPLE), "--context", str(context)]
+            subprocess.run(command + [str(conftest), "--json-out", str(state)],
+                           check=True, capture_output=True)
+            rows = {row["rule_id"]: row for row in findings.read_object(state)["findings"]}
+            self.assertEqual(len(rows), 5)
+            failure, warning = rows["K8S003"], rows["DEMO-WARN-001"]
+            self.assertEqual(failure["fingerprint"], "0e16e08e51ea5186be692ebf81db4b2fb21cc6a342d06efd5a1fe995d5c6a717")
+            self.assertEqual((failure["occurrences"], failure["priority"]), (2, "P1"))
+            self.assertEqual(failure["component"], "Deployment/demo-web containers/web")
+            self.assertEqual(warning["fingerprint"], "5957e5a718e7f6ba6ce2ecce6d8485c30b3585818549aab31936d0c6b6ce9a08")
+            self.assertEqual((warning["severity"], warning["priority"]), ("MEDIUM", "P2"))
+            self.assertEqual((warning["location"], warning["lines"]), ("deploy/templates/web.yaml", [12]))
+            self.assertEqual(len(findings.load_baseline(findings.read_json(conftest), None)), 2)
+
+            after = directory / "after.json"
+            after.write_text(json.dumps([{
+                "filename": "deploy/demo-web.yaml", "namespace": "main",
+                "warnings": [{"msg": "New warning", "metadata": {"query": "data.main.warn_limits"}}],
+            }]), encoding="utf-8")
+            output = directory / "comparison.json"
+            subprocess.run(command + [str(after), "--baseline", str(state), "--json-out", str(output)],
+                           check=True, capture_output=True)
+            rows = {row["rule_id"]: row["status"] for row in findings.read_object(output)["findings"]}
+            self.assertEqual(rows["K8S003"], "Resolved")
+            self.assertEqual(rows["DEMO-WARN-001"], "Resolved")
+            self.assertEqual(rows["DEMO-VULN-001"], "Open")
+            self.assertEqual(rows["data.main.warn_limits"], "New")
+
     def test_cli_rejects_output_overwriting_source(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), str(SAMPLE), "--json-out", str(SAMPLE)],

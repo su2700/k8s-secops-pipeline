@@ -1,6 +1,7 @@
 package findings
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -146,8 +147,12 @@ func imageRepository(reference string) string {
 	return name[:leafStart] + leaf
 }
 
-// ParseBaseline accepts either a raw Trivy report or a previously emitted state.
+// ParseBaseline accepts either a raw scanner report or a previously emitted state.
 func ParseBaseline(ctx context.Context, data []byte, assetOverride string) (Set, error) {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+		set := make(Set)
+		return set, ParseConftest(ctx, data, assetOverride, set)
+	}
 	var header struct {
 		Format json.RawMessage `json:"format"`
 	}

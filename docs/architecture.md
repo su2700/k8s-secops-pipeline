@@ -6,32 +6,32 @@ The PR gate gives contributors an immediate pass or fail from the manifests and 
 Code, Dockerfile, or Kubernetes/IaC change
                     |
                     v
-       PR security gate (GitHub Actions)
-       scripts/run-local-checks.sh
+       Security gate (PR or push to main)
        +-- Trivy config: manifests and supported IaC
        +-- Conftest: Kubernetes workload policy
        +-- Docker build -> Trivy image: built image
                     |
                     +--> Pass/fail and findings in job logs
                     |
-       Trivy JSON from the gate scans
+       Trivy + Conftest JSON -> secgate normalize, deduplicate, rank
                     |
-                    v
-       secgate
-       Normalize -> fingerprint -> deduplicate -> rank
-                    |
-                    v
-       Markdown + JSON in the workflow artifact
-                    |
-                    v
-       Triage -> fix in PR -> rerun gate -> export new scan
-                    |
-                    v
-       Compare new scan with saved JSON or raw baseline
-           Resolved             Open             New
+          +---------+-----------+
+          |                     |
+          v                     v
+    Successful main scan      PR scan
+    Save findings.json        Restore latest main cache
+    in Actions cache   -----> Compare when all three reports are available
+                                |
+                                v
+                         Resolved / Open / New
+                                |
+                                v
+                  Job Summary + secgate-reports artifact
 ```
 
-The current workflow runs the gate on pull requests, including new commits to an open PR. The gate exports Trivy vulnerability and misconfiguration results as JSON. After the gate runs, `secgate` normalizes available results and the workflow uploads `findings.json` and `findings.md` together as `secgate-reports`. Reporting steps run even when the gate fails, and reporting failures leave the gate result intact. Conftest denials appear in the gate logs. Baseline selection and comparison remain manual.
+The workflow scans pull requests and pushes to `main`. On a successful `main` push with all three scan reports, it saves the normalized state using a versioned cache key per run attempt. PR runs restore the newest available cache under that key prefix. The workflow token keeps `contents: read`, and the PR path uses the cache restore action only.
+
+Every run with valid scanner results can publish `findings.json` and `findings.md`, including runs where the gate fails. PR comparisons also publish `diff.json`. The Job Summary includes the Markdown report and explains when a comparison falls back to current-scan results. A missing scan, missing or expired cache, or unusable baseline prevents comparison. Conftest denials remain visible in the gate logs and also appear with warnings in the combined report. Reporting does not change the gate result.
 
 ## Gate and triage decisions
 
@@ -40,7 +40,7 @@ The current workflow runs the gate on pull requests, including new commits to an
 | Trivy configuration scan | Blocks HIGH and CRITICAL findings in checked-in Kubernetes manifests and supported IaC. |
 | Conftest | Blocks privileged containers, any `hostPath`, and missing CPU or memory limits on regular and init containers. |
 | Docker build and Trivy image scan | Builds the root Dockerfile and scans the local image. Any HIGH or CRITICAL vulnerability fails the gate, including findings without a published fix. |
-| Findings processor | Groups repeated Trivy findings by asset, ID, location, and package or resource. It records occurrence counts and ranks findings from P0 through Low using severity, fix availability, known exploit signals, and asset context. |
+| Findings processor | Groups repeated Trivy and Conftest findings by asset, ID, location, and package or resource. It records occurrence counts and ranks findings from P0 through Low using severity, fix availability, known exploit signals, and asset context. |
 | Baseline comparison | Labels findings absent from the current scan as Resolved, retained findings as Open, and current-only findings as New. Use successful scans with the same scope and filters. |
 
 The gate uses scanner severities and explicit policy denials. Processor priorities guide triage after a scan and have no effect on the workflow exit code. Enable the `Security gate` job as a required check in branch protection to enforce it on merges.
@@ -50,6 +50,8 @@ The gate uses scanner severities and explicit policy denials. Processor prioriti
 Pass several current report paths to consolidate them. A finding's fingerprint uses its asset, rule ID, location, and package or resource. Image assets use the repository name without the tag or digest. Package versions and source line numbers are retained as evidence and excluded from identity. Use `--asset NAME` for one logical asset when its image repository changes or when it needs a separate identity. Use the same asset name when creating and reusing a baseline state.
 
 The processor classifies findings present only in the baseline as **Resolved**, present in both scans as **Open**, and present only in the current scan as **New**. Compare successful scans with the same asset scope and scanner filters so absence is meaningful. A standalone scan labels its findings **Open**.
+
+Conftest failures default to HIGH and warnings to MEDIUM unless the rule supplies recognized severity metadata. The processor uses a structured rule ID or the bracketed ID in the message, then falls back to the Conftest query. It records the tested filename, the resource or component when available, and the source file and line when the rule provides a location.
 
 ## Priority and asset context
 
@@ -83,7 +85,7 @@ Start the disposable kind cluster when you need runtime evidence. The startup sc
 
 Trivy and Conftest run as CLI tools on a standard runner. The same shell entry point works locally, and a standard-library Python processor produces reviewable files. Small teams can maintain the rules and reproduce decisions without operating a central application, database, or scanner service.
 
-A centralized commercial platform can provide shared dashboards, long-term history, and ownership workflows. This repository keeps those functions out of the first deployment, at the cost of manual report retention and baseline selection. The normalized JSON is the starting point for adding an artifact store or a publishing integration when a team needs one.
+A centralized commercial platform can provide shared dashboards, long-term history, and ownership workflows. This repository keeps those functions out of the first deployment, and uses Actions artifacts for report retention and the Actions cache for automatic baseline selection. The normalized JSON can also feed a publishing integration.
 
 ## Python and Go in this project
 

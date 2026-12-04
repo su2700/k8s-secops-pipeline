@@ -133,3 +133,57 @@ func TestEmptyOrInvalidTrivyReport(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedConftestTrivyBaseline(t *testing.T) {
+	ctx := context.Background()
+	conftest, err := os.ReadFile("../../examples/sample-conftest-report.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := parse(t, sample(t))
+	if err := ParseScannerReport(ctx, conftest, "", set); err != nil {
+		t.Fatal(err)
+	}
+	config := Context{Assets: map[string]AssetFlags{"deploy/demo-web.yaml": {Exposed: true}}}
+	report := BuildReport(set, nil, config)
+	if len(report.Findings) != 5 {
+		t.Fatalf("got %d distinct findings, want 5", len(report.Findings))
+	}
+	const failureID = "0e16e08e51ea5186be692ebf81db4b2fb21cc6a342d06efd5a1fe995d5c6a717"
+	const warningID = "5957e5a718e7f6ba6ce2ecce6d8485c30b3585818549aab31936d0c6b6ce9a08"
+	for _, row := range report.Findings {
+		switch row.RuleID {
+		case "K8S003":
+			if row.Fingerprint != failureID || row.Occurrences != 2 || row.Priority != "P1" ||
+				row.Component != "Deployment/demo-web containers/web" {
+				t.Errorf("unexpected Conftest failure: %+v", row)
+			}
+		case "DEMO-WARN-001":
+			if row.Fingerprint != warningID || row.Priority != "P2" || row.Severity != "MEDIUM" ||
+				row.Location != "deploy/templates/web.yaml" || !reflect.DeepEqual(row.Lines, []int{12}) {
+				t.Errorf("unexpected Conftest warning: %+v", row)
+			}
+		}
+	}
+	rawBaseline, err := ParseBaseline(ctx, conftest, "")
+	if err != nil || len(rawBaseline) != 2 {
+		t.Fatalf("raw Conftest baseline: %v, %v", rawBaseline, err)
+	}
+	state, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := ParseBaseline(ctx, state, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := parse(t, sample(t))
+	if err := ParseScannerReport(ctx, []byte(`[{"filename":"deploy/demo-web.yaml","namespace":"main","warnings":[{"msg":"New warning","metadata":{"query":"data.main.warn_limits"}}]}]`), "", after); err != nil {
+		t.Fatal(err)
+	}
+	diff := BuildReport(after, baseline, config).Diff()
+	if len(diff.Resolved) != 2 || len(diff.StillOpen) != 3 || len(diff.New) != 1 ||
+		diff.New[0].RuleID != "data.main.warn_limits" {
+		t.Fatalf("unexpected mixed comparison: %+v", diff)
+	}
+}

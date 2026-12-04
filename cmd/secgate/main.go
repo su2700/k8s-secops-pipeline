@@ -27,9 +27,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "publish-pr" {
+		return publishPR(ctx, args[1:], stdout, stderr, githubPublisher())
+	}
 	flags := flag.NewFlagSet("secgate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	baselinePath := flags.String("baseline", "", "previous Trivy report or processed JSON state")
+	baselinePath := flags.String("baseline", "", "previous scanner report or processed JSON state")
 	asset := flags.String("asset", "", "stable asset name for reports covering one asset")
 	contextPath := flags.String("context", "", "JSON file with asset flags and known exploit IDs")
 	exposed := flags.String("exposed", "", "comma-separated exposed asset names")
@@ -39,6 +42,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	diffPath := flags.String("out-diff", "", "optional grouped comparison JSON path")
 	flags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: secgate [options] REPORT.json [REPORT.json ...]")
+		fmt.Fprintln(stderr, "       secgate publish-pr --help")
 		flags.PrintDefaults()
 	}
 
@@ -80,7 +84,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if err := findings.ParseTrivy(ctx, data, strings.TrimSpace(*asset), current); err != nil {
+		if err := findings.ParseScannerReport(ctx, data, strings.TrimSpace(*asset), current); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}

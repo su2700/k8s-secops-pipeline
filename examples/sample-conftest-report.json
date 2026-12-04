@@ -1,0 +1,28 @@
+[
+  {
+    "filename": "./deploy/demo-web.yaml",
+    "namespace": "main",
+    "successes": 1,
+    "failures": [
+      {
+        "msg": "[K8S003] Deployment/demo-web containers/web: set resources.limits.cpu",
+        "metadata": {"query": "data.main.deny"}
+      },
+      {
+        "msg": "[K8S003] Deployment/demo-web containers/web: set resources.limits.memory",
+        "metadata": {"query": "data.main.deny"}
+      }
+    ],
+    "warnings": [
+      {
+        "msg": "Set a readiness probe",
+        "loc": {"file": "./deploy/templates/web.yaml", "line": 12},
+        "metadata": {
+          "rule_id": "DEMO-WARN-001",
+          "query": "data.main.warn",
+          "resource": "Deployment/demo-web containers/web"
+        }
+      }
+    ]
+  }
+]

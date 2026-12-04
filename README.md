@@ -7,7 +7,7 @@ Kubernetes misconfigurations and vulnerable images can reach review through diff
 ## Approach
 
 - **Block in CI.** Trivy scans manifests, IaC, and the image built from the root Dockerfile. Conftest enforces Kubernetes workload rules.
-- **Triage locally.** The findings processor deduplicates Trivy JSON, counts occurrences, and ranks distinct findings from P0 through Low.
+- **Triage locally.** The findings processor deduplicates Trivy and Conftest JSON, counts occurrences, and ranks distinct findings from P0 through Low.
 - **Verify the fix.** Compare a new scan with a saved baseline to report Resolved, Open, and New findings in Markdown and JSON. Start the kind lab only when a rollout or service needs runtime verification.
 
 See the [architecture and data flow](docs/architecture.md) and the [operational runbook](docs/runbook.md).
@@ -66,7 +66,7 @@ CGO_ENABLED=0 go build -o bin/secgate ./cmd/secgate
 ./bin/secgate examples/sample-trivy-report.json --out-json /tmp/secgate-findings.json
 ```
 
-In CI or locally, run the binary after exporting Trivy JSON. Pass the new report as input and a raw report or normalized JSON state as the baseline.
+To reproduce a comparison locally, run the binary after exporting scanner JSON. Pass the new reports as inputs and a raw report or normalized JSON state as the baseline.
 
 ```bash
 ./bin/secgate after.json --baseline before.json \
@@ -77,11 +77,52 @@ In CI or locally, run the binary after exporting Trivy JSON. Pass the new report
 
 Pass comma-separated asset names to `--exposed` and `--critical`. These flags supplement the asset flags in the optional `--context` JSON file. Use `--asset NAME` when a single logical asset needs a stable identifier across both scans. Markdown defaults to stdout and JSON defaults to `findings.json`. The publishing adapter writes the JSON preview locally in dry-run mode.
 
+## Test the findings contract
+
+Run the same checks as the **Tests and findings contract** job locally.
+
+```bash
+go test -v ./...
+python3 -m unittest discover -s tests -v
+python3 -m unittest tests.contract_findings -v
+```
+
+The contract test builds `secgate` and runs both CLIs on mixed Trivy and Conftest input. It checks the normalized schema, fingerprints, ordering, priorities, and status changes, then verifies that each CLI can read the other's baseline.
+
 ## PR security gate
 
 Start Docker and run `./scripts/run-local-checks.sh`. The repository-wide check skips the intentionally unsafe fixture and builds the root Dockerfile locally. Trivy blocks any HIGH or CRITICAL misconfiguration or image vulnerability, including findings without a published fix. The image is scanned locally without a registry push.
 
-The [PR workflow](.github/workflows/pr-security-gate.yml) runs the same command with read-only repository access. Mark the `Security gate` job as a required check in branch protection and require maintainer review for changes to the workflow, check script, and policies. Download the `secgate-reports` artifact from the workflow run for `findings.json` and `findings.md`. Reporting runs after the gate even when findings block the PR. The artifact combines available Trivy reports, and Conftest denials remain in the job log. Baseline comparison is a separate command, as shown above.
+The [PR workflow](.github/workflows/pr-security-gate.yml) runs the same command with read-only repository access. Mark `Security gate` and `Tests and findings contract` as required checks in branch protection and require maintainer review for changes to the workflow, check script, and policies. In PR Checks, open **Security gate > Details** and view the workflow run summary. The `secgate-reports` artifact contains `findings.json` and `findings.md`, plus `diff.json` when a comparison succeeds. Reporting runs even when findings block the PR. The reports combine Trivy findings with Conftest failures and warnings, and the gate still prints Conftest results in the job log.
+
+A successful push to `main` with all three scan reports saves its `findings.json` to the Actions cache. PR runs compare against the newest available baseline and show **Resolved**, **Open**, and **New**. If the cache is missing or expired, the baseline is invalid, or a current scan report is missing, the summary explains why it shows only current findings. Reporting and cache failures leave the gate result intact.
+
+To export scanner JSON locally, set `TRIVY_REPORT_DIR` to an absolute path for a fresh directory outside the scan target. Exporting Conftest JSON requires Python 3 and preserves the usual gate logs and exit code.
+
+```bash
+report_dir="$(mktemp -d)/reports"
+TRIVY_REPORT_DIR="$report_dir" ./scripts/run-local-checks.sh
+./bin/secgate "$report_dir/config.json" "$report_dir/image.json" "$report_dir/conftest.json"
+```
+
+## Publish a PR comment
+
+Preview the comment from a normalized `findings.json` without contacting GitHub.
+
+```bash
+./bin/secgate publish-pr --report-json findings.json
+```
+
+Set `GITHUB_TOKEN` to a token with pull request write access for the target repository, then opt in to publication.
+
+```bash
+./bin/secgate publish-pr --publish --report-json findings.json \
+  --repo OWNER/REPO --pr 123
+```
+
+The publisher updates its existing comment in place and skips an identical update. Use the same GitHub identity across runs to keep one comment. The preview shows New, Resolved, and Open totals and up to ten P0/P1 findings with their affected assets.
+
+The workflow publishes automatically for same-repository PRs once the base branch contains the publisher. A separate job builds it from the PR's base commit and downloads only the workflow's findings artifact. That job alone requests `pull-requests: write`. Fork and Dependabot PRs still receive Job Summaries and artifacts whenever scans produce results. Comment publication leaves the scan gate result intact.
 
 ## Run the local kind lab
 

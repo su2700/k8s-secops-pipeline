@@ -2,18 +2,48 @@ name: PR security gate
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
+  tests:
+    name: Tests and findings contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run Go unit tests
+        run: go test -v ./...
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run the Go and Python findings contract
+        run: python3 -m unittest tests.contract_findings -v
+
   security-gate:
     name: Security gate
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      report_artifact_id: ${{ steps.upload-reports.outputs['artifact-id'] }}
 
     steps:
-      - name: Check out the pull request
+      - name: Check out the revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -50,6 +80,15 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Restore latest main baseline
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.setup-go.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/secgate-baseline/findings.json
+          key: secgate-main-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: secgate-main-v2-
+
       - name: Generate security reports
         id: reports
         if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
@@ -58,14 +97,16 @@ jobs:
         env:
           TRIVY_REPORT_DIR: ${{ runner.temp }}/trivy-reports
           SECGATE_REPORT_DIR: ${{ runner.temp }}/secgate-reports
+          BASELINE_FILE: ${{ runner.temp }}/secgate-baseline/findings.json
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
         run: |
           reports=()
-          for kind in config image; do
+          for kind in config image conftest; do
             report="$TRIVY_REPORT_DIR/$kind.json"
             if [[ -s "$report" ]]; then
               reports+=("$report")
             else
-              echo "::warning::Trivy $kind did not produce a report."
+              echo "::warning::Scan report $kind.json is missing."
             fi
           done
           if (( ${#reports[@]} == 0 )); then
@@ -74,12 +115,45 @@ jobs:
 
           mkdir "$SECGATE_REPORT_DIR"
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/secgate" ./cmd/secgate
-          "$RUNNER_TEMP/secgate" "${reports[@]}" \
-            --out-json "$SECGATE_REPORT_DIR/findings.json" \
-            --out-md "$SECGATE_REPORT_DIR/findings.md"
+          secgate=("$RUNNER_TEMP/secgate" "${reports[@]}"
+            --out-json "$SECGATE_REPORT_DIR/findings.json"
+            --out-md "$SECGATE_REPORT_DIR/findings.md")
+          summary_note=""
+          compared=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if (( ${#reports[@]} < 3 )); then
+              summary_note="Baseline comparison skipped because a scan report is missing."
+            elif [[ ! -s "$BASELINE_FILE" ]]; then
+              summary_note="No main baseline was available. This summary shows the current scan."
+            elif "${secgate[@]}" --baseline "$BASELINE_FILE" --out-diff "$SECGATE_REPORT_DIR/diff.json"; then
+              compared=true
+              summary_note="Compared with the latest available successful main scan."
+            else
+              echo "::warning::Baseline comparison failed. Generating a current-scan report."
+              rm -f "$SECGATE_REPORT_DIR/diff.json"
+              summary_note="The main baseline could not be used. This summary shows the current scan."
+            fi
+          fi
+          if [[ "$compared" == false ]]; then
+            "${secgate[@]}"
+          fi
+
           echo "available=true" >> "$GITHUB_OUTPUT"
+          {
+            cat "$SECGATE_REPORT_DIR/findings.md"
+            if [[ -n "$summary_note" ]]; then
+              printf '\n%s\n' "$summary_note"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GATE_OUTCOME" == success && ${#reports[@]} == 3 ]]; then
+            mkdir -p "$(dirname "$BASELINE_FILE")"
+            cp "$SECGATE_REPORT_DIR/findings.json" "$BASELINE_FILE"
+            echo "baseline_ready=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload security reports
+        id: upload-reports
         if: ${{ !cancelled() && steps.reports.outputs.available == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -88,4 +162,78 @@ jobs:
           path: |
             ${{ runner.temp }}/secgate-reports/findings.json
             ${{ runner.temp }}/secgate-reports/findings.md
+            ${{ runner.temp }}/secgate-reports/diff.json
           if-no-files-found: error
+
+      - name: Save main baseline
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gate.outcome == 'success' && steps.reports.outputs.baseline_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/secgate-baseline/findings.json
+          key: secgate-main-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+  publish-pr-comment:
+    name: Publish secgate PR comment
+    needs: security-gate
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]' &&
+          needs.security-gate.outputs.report_artifact_id != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: secgate-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+
+    steps:
+      # Run the publisher from the trusted base revision. Only consume PR output as data.
+      - name: Check out the trusted base revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Check publisher availability
+        id: publisher
+        run: |
+          if [[ -f cmd/secgate/publish.go ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The base revision does not yet include the PR comment publisher."
+          fi
+
+      - name: Set up Go
+        if: steps.publisher.outputs.available == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the publisher
+        if: steps.publisher.outputs.available == 'true'
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/secgate-publisher" ./cmd/secgate
+
+      - name: Download the findings artifact
+        if: steps.publisher.outputs.available == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.security-gate.outputs.report_artifact_id }}
+          path: ${{ runner.temp }}/secgate-input
+
+      - name: Publish or update the PR comment
+        if: steps.publisher.outputs.available == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          "$RUNNER_TEMP/secgate-publisher" publish-pr --publish \
+            --report-json "$RUNNER_TEMP/secgate-input/findings.json" \
+            --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
+            --head-sha "$PR_HEAD_SHA" --author 'github-actions[bot]'

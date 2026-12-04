@@ -71,16 +71,54 @@ run_trivy() {
   return "$scan_status"
 }
 
+# Restrict both Conftest output modes to the same set of manifests.
+find_manifests() {
+  find . \( -type d \( -name .git "${fixture_skip[@]}" \) -prune \) -o \
+    \( -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) "$@" \)
+}
+
+export_conftest() (
+  local batches
+  batches="$(mktemp -d "$TRIVY_REPORT_DIR/conftest.XXXXXXXX")" || exit 1
+  trap 'rm -r -- "$batches"' EXIT
+
+  # find may split large manifest sets into several commands.
+  find_manifests -exec bash -c '
+    dir="$1"; policy="$2"; shift 2
+    batch="$(mktemp "$dir/batch.XXXXXXXX")" || exit 1
+    code=0
+    conftest test --no-color --output json --policy "$policy" "$@" > "$batch" || code=$?
+    [[ "$code" -le 1 && -s "$batch" ]]
+  ' bash "$batches" "$repo_dir/policies/k8s" {} + || exit 1
+
+  python3 - "$batches" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+rows = []
+for batch in sorted(directory.glob("batch.*")):
+    result = json.loads(batch.read_text(encoding="utf-8"))
+    if not isinstance(result, list):
+        raise ValueError(f"{batch.name}: expected a Conftest result array")
+    rows.extend(result)
+(directory / "report.json").write_text(json.dumps(rows) + "\n", encoding="utf-8")
+PYTHON
+  [[ -s "$batches/report.json" ]] || exit 1
+  mv -- "$batches/report.json" "$TRIVY_REPORT_DIR/conftest.json"
+)
+
 status=0
 printf '\n== Trivy configuration scan ==\n'
 run_trivy config misconfig --config '' --ignorefile '' --severity HIGH,CRITICAL --exit-code 1 \
   "${config_skip[@]}" . || status=1
 
 printf '\n== Kubernetes workload policies ==\n'
-# Pass only YAML and JSON files to the workload policy parser.
-find . \( -type d \( -name .git "${fixture_skip[@]}" \) -prune \) -o \
-  \( -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) \
-  -exec conftest test --no-color --policy "$repo_dir/policies/k8s" {} + \) || status=1
+find_manifests -exec conftest test --no-color --policy "$repo_dir/policies/k8s" {} + || status=1
+if [[ -n "${TRIVY_REPORT_DIR:-}" ]]; then
+  export_conftest || printf 'Warning: unable to export the Conftest report.\n' >&2
+fi
 
 if "$full_scan"; then
   printf '\n== Build and scan the container image ==\n'

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, fields
 import hashlib
 from html import escape
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -109,6 +110,63 @@ def normalize_trivy(report, asset_override=None):
                 )
 
 
+CONFTEST_RULE = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9_.-]*)\]")
+
+
+def normalize_conftest(report, asset_override=None):
+    """Yield the shared finding model from a Conftest result array."""
+    for index, result in enumerate(object_list(report, "Conftest report")):
+        namespace = clean(result.get("namespace"))
+        if not namespace:
+            raise ValueError(f"Conftest result {index} must have a namespace")
+        filename = clean(result.get("filename")).removeprefix("./")
+        for key, default_severity, disposition in (
+            ("failures", "HIGH", "failure"), ("warnings", "MEDIUM", "warning"),
+        ):
+            for entry in object_list(result.get(key), key):
+                message = clean(entry.get("msg"))
+                if not message:
+                    raise ValueError(f"Conftest result {index} has a finding without a message")
+                metadata = entry.get("metadata")
+                loc = entry.get("loc")
+                if metadata is None:
+                    metadata = {}
+                if loc is None:
+                    loc = {}
+                if not isinstance(metadata, dict) or not isinstance(loc, dict):
+                    raise ValueError("Conftest metadata and loc must be objects")
+                rule = clean(metadata.get("rule_id"))
+                component = clean(metadata.get("resource"))
+                match = CONFTEST_RULE.match(message)
+                if match:
+                    rule = rule or match[1]
+                    prefix, separator, _ = message[match.end():].strip().partition(": ")
+                    if separator:
+                        component = component or prefix.strip()
+                rule = rule or clean(metadata.get("query")) or f"{namespace}.{disposition}"
+
+                location = clean(loc.get("file")).removeprefix("./")
+                asset = asset_override or filename or location
+                if not asset:
+                    raise ValueError(f"Conftest result {index} has a finding without a file or asset")
+                line = loc.get("line")
+                severity = clean(metadata.get("severity")).upper()
+                yield Finding(
+                    asset=asset, rule_id=rule, location=location or filename or asset,
+                    component=component, kind="misconfiguration",
+                    severity=severity if severity in SEVERITIES else default_severity,
+                    title=message, lines=(line,) if type(line) is int and line > 0 else (),
+                )
+
+
+def normalize_report(report, asset_override=None):
+    if isinstance(report, list):
+        return normalize_conftest(report, asset_override)
+    if isinstance(report, dict):
+        return normalize_trivy(report, asset_override)
+    raise ValueError("expected a Trivy JSON object or a Conftest result array")
+
+
 def deduplicate(findings):
     unique = {}
     for finding in findings:
@@ -129,16 +187,20 @@ def deduplicate(findings):
     return unique
 
 
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def read_object(path):
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = read_json(path)
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a JSON object")
     return value
 
 
 def load_baseline(report, asset_override):
-    if "format" not in report:
-        return deduplicate(normalize_trivy(report, asset_override))
+    if not isinstance(report, dict) or "format" not in report:
+        return deduplicate(normalize_report(report, asset_override))
     if report["format"] != STATE_FORMAT or not isinstance(report.get("findings"), list):
         raise ValueError("unsupported baseline state format")
     state = {}
@@ -258,13 +320,13 @@ def push_to_defectdojo(report, output_path, *, dry_run=True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reports", type=Path, nargs="+", help="current Trivy JSON reports")
-    parser.add_argument("--baseline", type=Path, help="previous Trivy report or generated JSON state")
+    parser.add_argument("reports", type=Path, nargs="+", help="current Trivy or Conftest JSON reports")
+    parser.add_argument("--baseline", type=Path, help="previous scanner report or generated JSON state")
     parser.add_argument("--asset", help="stable asset name for reports covering one logical asset")
     parser.add_argument("--context", type=Path, help="JSON file with asset flags and known exploit IDs")
     parser.add_argument("--json-out", type=Path, default=Path("findings.json"), help="dry-run JSON output path")
     parser.add_argument("--markdown-out", type=Path, help="Markdown path (defaults to stdout)")
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
     try:
         inputs = {path.resolve() for path in [*args.reports, args.baseline, args.context] if path}
         outputs = [path.resolve() for path in (args.json_out, args.markdown_out) if path]
@@ -272,9 +334,9 @@ def main(argv=None):
             raise ValueError("use distinct paths for inputs and outputs")
         asset = clean(args.asset) or None
         current = deduplicate(
-            finding for path in args.reports for finding in normalize_trivy(read_object(path), asset)
+            finding for path in args.reports for finding in normalize_report(read_json(path), asset)
         )
-        baseline = load_baseline(read_object(args.baseline), asset) if args.baseline else None
+        baseline = load_baseline(read_json(args.baseline), asset) if args.baseline else None
         report = build_report(current, baseline, read_context(args.context))
         summary = render_markdown(report)
         push_to_defectdojo(report, args.json_out)
